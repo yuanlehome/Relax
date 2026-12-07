@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 _NAMESPACE = "relax-replay"
 _BASE_READ_BATCH_BYTES = 64 << 20
+_DELETE_BATCH_KEYS = 4096
 _SIMPLE_STORAGE_PUBLICATION_WORKERS = 4
 BODY_PARTITION_PREFIX = "__replay_body__:"
 
@@ -213,6 +214,9 @@ def tq_client_factory(connection: Any, *, body_partition: str) -> Any:
             client.storage_manager._select_by_positions = lambda data, positions: _select_body_rows(
                 data, positions, select
             )
+            from .ack_readback import install_replay_ack_readback
+
+            install_replay_ack_readback(client, body_partition)
     except BaseException:
         client.close()
         raise
@@ -333,7 +337,16 @@ class TQBodyBackend:
         else:
             # Preserve existing handling for other equally shaped bodies.
             body = torch.stack([torch.from_numpy(value) for value in values])
-        client.put(TensorDict({"replay_body": body}, batch_size=[len(keys)]), metadata=meta)
+        from .ack_readback import replay_put_once
+
+        replay_put_once(
+            client,
+            self.partition,
+            keys,
+            meta,
+            values,
+            TensorDict({"replay_body": body}, batch_size=[len(keys)]),
+        )
 
     def read(self, keys: list[str]) -> list[Any]:
         return self._read(keys, cache_metadata=False)
@@ -412,9 +425,11 @@ class TQBodyBackend:
             for key in keys:
                 self._encoded_metadata.pop(key, None)
             client = self.client()
-            meta = client.kv_retrieve_meta(keys=keys, partition_id=self.partition, create=False)
-            if meta.size:
-                client.clear_samples(meta)
+            for start in range(0, len(keys), _DELETE_BATCH_KEYS):
+                batch = keys[start : start + _DELETE_BATCH_KEYS]
+                meta = client.kv_retrieve_meta(keys=batch, partition_id=self.partition, create=False)
+                if meta.size:
+                    client.clear_samples(meta)
 
     def close(self) -> None:
         with self._lock:

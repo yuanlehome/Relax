@@ -19,6 +19,7 @@ from relax.utils.logging_utils import get_logger
 
 
 logger = get_logger(__name__)
+PHYSICAL_POOL_SCOPE = "claude-code-harbor-physical-v1"
 
 
 def _process_identity(pid: int) -> str | None:
@@ -100,11 +101,35 @@ class SessionPool:
     remains in Relax.
     """
 
-    def __init__(self, cache_root: Path, scope: str, capacity: int) -> None:
+    def __init__(
+        self,
+        cache_root: Path,
+        scope: str,
+        capacity: int,
+        *,
+        budget_sha256: str | None = None,
+        legacy_debits: int = 0,
+    ) -> None:
         if type(capacity) is not int or capacity <= 0:
             raise ValueError("Harbor Session capacity must be a positive integer")
         if not scope or len(scope) > 512:
             raise ValueError("Harbor Session pool needs a bounded, nonempty run scope")
+        if budget_sha256 is not None:
+            if (
+                scope != PHYSICAL_POOL_SCOPE
+                or capacity != 56
+                or len(budget_sha256) != 64
+                or any(value not in "0123456789abcdef" for value in budget_sha256)
+                or type(legacy_debits) is not int
+                or legacy_debits < 0
+            ):
+                raise ValueError("Invalid Harbor physical budget binding")
+        elif legacy_debits != 0:
+            raise ValueError("Legacy debits require a pinned physical budget")
+        self.physical_budget = (
+            {"sha256": budget_sha256, "legacy_debits": legacy_debits} if budget_sha256 is not None else None
+        )
+        self.legacy_debits = legacy_debits
         self.scope = scope
         self.capacity = capacity
         self.boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -124,11 +149,42 @@ class SessionPool:
         capacity = int(raw)
         if capacity == 0:
             return None
-        return cls(
-            Path(os.environ["HARBOR_SIF_CACHE_ROOT"]),
-            os.environ["HARBOR_SESSION_POOL_SCOPE"],
-            capacity,
-        )
+        cache_root = Path(os.environ["HARBOR_SIF_CACHE_ROOT"]).resolve()
+        scope = os.environ["HARBOR_SESSION_POOL_SCOPE"]
+        if scope != PHYSICAL_POOL_SCOPE:
+            raise ValueError("Harbor production admission requires the stable physical pool scope")
+        path = Path(os.environ["HARBOR_SESSION_LEGACY_BUDGET_PATH"])
+        expected_sha256 = os.environ["HARBOR_SESSION_LEGACY_BUDGET_SHA256"]
+        if not path.is_absolute() or not path.resolve().is_relative_to(cache_root):
+            raise ValueError("Harbor physical budget must be inside the node-local cache")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise RuntimeError("Harbor physical budget must be a private regular owner file")
+            with os.fdopen(fd, "rb", closefd=False) as source:
+                raw = source.read(65537)
+        finally:
+            os.close(fd)
+        if len(raw) > 65536 or hashlib.sha256(raw).hexdigest() != expected_sha256:
+            raise ValueError("Harbor physical budget bytes differ from the launch pin")
+        budget = json.loads(raw)
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        if (
+            budget.get("schema") != "harbor-physical-budget-v1"
+            or budget.get("physical_scope") != PHYSICAL_POOL_SCOPE
+            or budget.get("capacity_per_node") != capacity
+            or budget.get("legacy_admission_fenced") is not True
+            or any(
+                not isinstance(budget.get(key), str)
+                or len(budget[key]) != 64
+                or any(value not in "0123456789abcdef" for value in budget[key])
+                for key in ("legacy_admission_fence_sha256", "legacy_snapshot_sha256")
+            )
+        ):
+            raise ValueError("Harbor physical budget schema or legacy fence is invalid")
+        node = budget["nodes"][boot_id]
+        return cls(cache_root, scope, capacity, budget_sha256=expected_sha256, legacy_debits=node["legacy_debits"])
 
     @contextmanager
     def _locked_state(self) -> Iterator[dict[str, Any]]:
@@ -150,11 +206,14 @@ class SessionPool:
                     "pending": {},
                     "slots": {},
                 }
+                if self.physical_budget is not None:
+                    state["physical_budget"] = self.physical_budget
             if (
                 state.get("schema") != 1
                 or state.get("scope") != self.scope
                 or state.get("boot_id") != self.boot_id
                 or state.get("capacity") != self.capacity
+                or state.get("physical_budget") != self.physical_budget
             ):
                 raise RuntimeError("Harbor Session pool scope, boot or capacity differs")
             before = json.dumps(state, sort_keys=True)
@@ -215,7 +274,8 @@ class SessionPool:
                     raise RuntimeError("Harbor Session queue ownership was lost")
                 if state["pending"][ticket]["token"] != owner["token"]:
                     raise RuntimeError("Harbor Session queue identity changed")
-                for index in range(self.capacity):
+                # Foreign unknown leases remain debited; only this pool's receipts can refund its own slots.
+                for index in range(max(0, self.capacity - self.legacy_debits)):
                     fd = os.open(self.directory / f"slot-{index}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -11,7 +11,7 @@ import pytest
 from relax.agentic.pipeline import runtime
 
 
-def adapter(monkeypatch, client: httpx.AsyncClient, *, lifecycle: bool = False):
+def adapter(monkeypatch, client: httpx.AsyncClient, *, lifecycle: bool = False, pending_request: bool = True):
     backend = object.__new__(runtime.SGLangBackendAdapter)
     backend._args = SimpleNamespace(
         sglang_router_ip="router",
@@ -22,7 +22,7 @@ def adapter(monkeypatch, client: httpx.AsyncClient, *, lifecycle: bool = False):
     )
     attempt = runtime._BackendAttempt("relax-agentic-r3-mm-exact-wire-id", set())
     attempt.send_done.set()  # The generate response was lost before cleanup began.
-    backend._requests = {"request": attempt}
+    backend._requests = {"request": attempt} if pending_request else {}
     backend._session_endpoints = {}
     backend._session_lifecycle = lifecycle
 
@@ -120,7 +120,7 @@ async def test_rejected_generate_400_releases_wire_owner(monkeypatch, context_er
         return httpx.Response(400, json={"error": detail})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        backend = adapter(monkeypatch, client)
+        backend = adapter(monkeypatch, client, pending_request=False)
         error_type = runtime.BackendContextLengthExceededError if context_error else httpx.HTTPStatusError
         with pytest.raises(error_type):
             await backend.generate(
@@ -208,7 +208,7 @@ async def test_pd_cancel_diagnostics_preserve_error_and_wire_owner(
         return httpx.Response(status, json=body, headers=headers)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        backend = adapter(monkeypatch, client)
+        backend = adapter(monkeypatch, client, pending_request=False)
         with pytest.raises(httpx.HTTPStatusError) as caught:
             await backend.generate(
                 input_ids=[1], sampling_params={"max_new_tokens": 1}, session_id="session", request_id="request"
@@ -225,3 +225,35 @@ async def test_pd_cancel_diagnostics_preserve_error_and_wire_owner(
     assert len(diagnostics) == 1
     assert f"backend_code={expected[1]} pd_cleanup={expected[0]}" in diagnostics[0]
     assert message not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_done", [False, True])
+async def test_generate_never_overwrites_an_owned_uncertain_attempt(monkeypatch, send_done):
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        backend = adapter(monkeypatch, client)
+        previous = backend._requests["request"]
+        previous.targets.add("http://original-engine")
+        if not send_done:
+            previous.send_done.clear()
+        with pytest.raises(RuntimeError, match="still has an owned attempt"):
+            await backend.generate(
+                input_ids=[1],
+                sampling_params={"max_new_tokens": 1},
+                session_id="session",
+                request_id="request",
+            )
+        assert backend._requests == {"request": previous}
+        assert backend._requests["request"] is previous
+        assert previous.wire_id == "relax-agentic-r3-mm-exact-wire-id"
+        assert previous.targets == {"http://original-engine"}
+        assert previous.send_done.is_set() is send_done
+        assert previous.pause_abort_ack_wire_id is None
+        assert previous.final_abort_ack_wire_id is None
+    assert calls == []

@@ -25,6 +25,7 @@ import ray
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from ray import serve
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from starlette.requests import ClientDisconnect
 
 from relax.agentic import AGENTIC_CHAT_API_ROUTE_PREFIX, AGENTIC_CHAT_API_SERVICE_NAME
@@ -41,6 +42,7 @@ from relax.agentic.pipeline import (
 from relax.agentic.pipeline.runtime import (
     BackendContextLengthExceededError,
     SGLangBackendAdapter,
+    _safe_exception_provenance,
     finish_before_cancellation,
 )
 from relax.agentic.profile import (
@@ -2805,7 +2807,12 @@ class AgenticSessionShard:
         if session.phase is not SessionPhase.ACTIVE:
             return
         group = session.group
-        if group.ownership is not GroupOwnership.RUNTIME or group.dropped or group.first_error() is not None:
+        if (
+            group.ownership is not GroupOwnership.RUNTIME
+            or group.drop_task is not None
+            or group.dropped
+            or group.first_error() is not None
+        ):
             return
         if group.eager_session_generation and not session.eager_timeout_active:
             return
@@ -3017,7 +3024,12 @@ class AgenticSessionShard:
         )
 
         def is_current() -> bool:
-            return session.phase is SessionPhase.ACTIVE and ir in session.live_irs and ir.runner_task is runner_task
+            return (
+                session.phase is SessionPhase.ACTIVE
+                and session.group.drop_task is None
+                and ir in session.live_irs
+                and ir.runner_task is runner_task
+            )
 
         async with session.lock:
             if not is_current():
@@ -3241,7 +3253,9 @@ class AgenticSessionShard:
                 category="infra",
                 reason=str(error),
             )
-            await self._handle_infra_failure(session, error)
+            await self._handle_infra_failure(
+                session, error, origin="model_request", request_key=_backend_request_id(ir)
+            )
             self._notify_state_change(group)
             return
 
@@ -3481,7 +3495,11 @@ class AgenticSessionShard:
         finally:
             first_ir.cancel()
             await asyncio.gather(first_ir, return_exceptions=True)
-        if session.phase is not SessionPhase.ACTIVE or self._session_records.get(session.session_id) is not session:
+        if (
+            session.phase is not SessionPhase.ACTIVE
+            or session.group.drop_task is not None
+            or self._session_records.get(session.session_id) is not session
+        ):
             return
         if not done and not session.first_ir_ready.is_set() and not process_wait.done():
             self._record_startup_event(session, "timeout")
@@ -3491,7 +3509,11 @@ class AgenticSessionShard:
             )
         else:
             process_error = await asyncio.shield(process_wait)
-        if session.phase is not SessionPhase.ACTIVE or self._session_records.get(session.session_id) is not session:
+        if (
+            session.phase is not SessionPhase.ACTIVE
+            or session.group.drop_task is not None
+            or self._session_records.get(session.session_id) is not session
+        ):
             return
         if process_error is None and not session.first_ir_ready.is_set():
             process_error = AgentExecutionError(
@@ -3517,7 +3539,7 @@ class AgenticSessionShard:
             return
         if not isinstance(process_error, Exception):
             process_error = RuntimeGroupError(f"agent session task cancelled unexpectedly for {session.session_id}")
-        await self._handle_infra_failure(session, process_error)
+        await self._handle_infra_failure(session, process_error, origin="agent_process_wait")
 
     async def _handle_controlled_agent_failure(
         self,
@@ -3543,8 +3565,33 @@ class AgenticSessionShard:
         self,
         session: _SessionRecord,
         error: Exception,
+        *,
+        origin: str = "unknown",
+        request_key: str | None = None,
     ) -> None:
         """Map process or transport failure to a Runtime group error."""
+
+        import hashlib
+        import traceback
+
+        frames = [
+            {"file": frame.filename, "line": frame.lineno, "function": frame.name}
+            for frame in traceback.extract_tb(error.__traceback__)
+        ]
+        logger.warning(
+            "Agentic infra exception origin=%s session_sha256=%s request_sha256=%s error_module=%s error_type=%s "
+            "phase=%s terminal=%s owner_drop=%s trace=%s exception_provenance=%s",
+            origin,
+            hashlib.sha256(session.session_id.encode()).hexdigest(),
+            hashlib.sha256(request_key.encode()).hexdigest() if request_key is not None else None,
+            type(error).__module__,
+            type(error).__qualname__,
+            session.phase.name,
+            session.result_cell.terminal,
+            session.group.drop_task is not None,
+            frames,
+            _safe_exception_provenance(error),
+        )
 
         wrapped = (
             error
@@ -4042,6 +4089,28 @@ class AgenticSessionShard:
             raise group.eager_failure
 
 
+def _session_shard_node_ids(config: Namespace) -> tuple[str, ...]:
+    """Read an explicit CPU-only owner placement contract from agent
+    settings."""
+    selected = None
+    for setting in getattr(config, "agent_env", ()):
+        key, separator, value = setting.partition("=")
+        if key.strip() == "HARBOR_SESSION_SHARD_NODE_IDS":
+            if not separator or selected is not None:
+                raise ValueError("Harbor Shard node IDs must be supplied exactly once")
+            selected = value
+    if selected is None:
+        return ()
+    node_ids = tuple(selected.split(","))
+    if (
+        len(node_ids) != _DEFAULT_SESSION_SHARD_COUNT
+        or len(node_ids) != len(set(node_ids))
+        or any(len(node_id) != 56 or any(char not in "0123456789abcdef" for char in node_id) for node_id in node_ids)
+    ):
+        raise ValueError("Harbor Shards require 16 unique qualified lowercase Ray node IDs")
+    return node_ids
+
+
 def create_agentic_session_shards(
     config: Namespace,
     admission_coordinator: Any,
@@ -4054,6 +4123,7 @@ def create_agentic_session_shards(
 
     shard_entries: list[tuple[str, Any]] = []
     shard_config = shard_generation_args(config)
+    shard_node_ids = _session_shard_node_ids(config)
     # The driver can join an existing Ray job before choosing its replay run.
     shard_env = {**_AGENTIC_SHARD_ALLOCATOR_ENV, **replay_manager.reference_environment()}
     try:
@@ -4064,7 +4134,11 @@ def create_agentic_session_shards(
                 # The head advertises zero CPU; this positive reservation keeps process owners on workers.
                 num_cpus=0.25,
                 max_restarts=0,
-                scheduling_strategy="SPREAD",
+                scheduling_strategy=(
+                    NodeAffinitySchedulingStrategy(node_id=shard_node_ids[placement], soft=False)
+                    if shard_node_ids
+                    else "SPREAD"
+                ),
                 runtime_env={"env_vars": shard_env},
             ).remote(
                 shard_config,

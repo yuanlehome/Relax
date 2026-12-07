@@ -189,7 +189,7 @@ class ProducerChunkWriter:
             if self._closed:
                 raise RuntimeError("Replay writer is closing")
             if self._error is not None:
-                raise self._error
+                raise RuntimeError(str(self._error)) from self._error
             self.pending_bytes += size
             self.peak_bytes = max(self.peak_bytes, self.pending_bytes)
 

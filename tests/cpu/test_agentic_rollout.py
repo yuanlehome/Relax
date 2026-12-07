@@ -245,6 +245,11 @@ async def test_resident_teacher_tracks_original_session(monkeypatch, cancel) -> 
         assert counts(pipeline.snapshot()["teacher_responses"], "A") == (2, 0)
         return
 
+    # OPD imports the real rollout encoder on its first prefill. Keep that
+    # module initialization outside the resident state-transition deadline.
+    from importlib import import_module
+
+    import_module("relax.engine.rollout.sglang_rollout")
     first = await asyncio.wait_for(pipeline.run_step(0), timeout=5)
     assert counts(first.metrics, "A") == (1, 0)
     assert counts(first.metrics, "B") == (1, 1)
@@ -2551,7 +2556,9 @@ async def test_agentic_persistent_router_503_fails_after_one_wait(monkeypatch, l
         calls.append(payload["rid"])
         raise _router_503()
 
-    async def handle_failure(_session, error):
+    async def handle_failure(_session, error, *, origin, request_key):
+        assert origin == "model_request"
+        assert request_key == "r1:0"
         failures.append(error)
 
     async def sleep(_seconds):
@@ -3851,3 +3858,413 @@ async def test_output_ids_contract_rejects_incomplete_probabilities(monkeypatch,
         meta.pop("output_token_logprobs_val_b64")
     with pytest.raises(ValueError):
         await _generate_output_ids_contract(monkeypatch, response, "none")
+
+
+# Real TCP faults cover the HTTP response/control arbitration without Ray, GPU,
+# containers or replay storage. Only response-lease storage faults are injected.
+_READERROR_REAL_TCP_RESULTS = []
+
+
+async def _real_socket_readerror_case(monkeypatch, kind):
+    import socket
+    import struct
+
+    from relax.utils import http_utils
+
+    rt, svc = runtime_mod, service_mod
+    direct = kind in {"pause_replaced_before_final_RST", "pause_replaced_during_final_RST"}
+    state = {"case": kind, "generation_count": 0, "abort_wires": [], "events": []}
+    opened, reset, abort_seen, ack_seen = (asyncio.Event() for _ in range(4))
+    release_abort, drop_entered, release_drop, failed_ack = (asyncio.Event() for _ in range(4))
+    handlers, writers = set(), set()
+
+    def event(name):
+        state["events"].append(name)
+
+    async def handler(reader, writer):
+        task = asyncio.current_task()
+        handlers.add(task)
+        writers.add(writer)
+        try:
+            header = await reader.readuntil(b"\r\n\r\n")
+            length = next(
+                (
+                    int(row.split(b":", 1)[1])
+                    for row in header.split(b"\r\n")
+                    if row.lower().startswith(b"content-length:")
+                ),
+                0,
+            )
+            body = json.loads(await reader.readexactly(length)) if length else {}
+            path = header.split(b" ", 2)[1]
+            if path == b"/generate":
+                state["generation_count"] += 1
+                state["generated_wire"] = body["rid"]
+                opened.set()
+                await reset.wait()
+                if kind == "pause_499":
+                    data = json.dumps({"error": {"message": "Request " + body["rid"] + " was aborted"}}).encode()
+                    status = b"499 Client Closed Request"
+                    writer.write(
+                        b"HTTP/1.1 "
+                        + status
+                        + b"\r\nContent-Type: application/json\r\nContent-Length: "
+                        + str(len(data)).encode()
+                        + b"\r\nConnection: close\r\n\r\n"
+                        + data
+                    )
+                    await writer.drain()
+                else:
+                    # Real httpx.ReadError: partial declared HTTP body then TCP RST.
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{")
+                    await writer.drain()
+                    writer.get_extra_info("socket").setsockopt(
+                        socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                    )
+                    writer.transport.abort()
+                    event("generation_RST")
+            elif path == b"/abort_request":
+                state["abort_wires"].append(body["rid"])
+                count = len(state["abort_wires"])
+                if kind == "pause_replaced_during_final_RST" and count == 2:
+                    adapter._requests["r1:0"] = rt._BackendAttempt("subsequent-wire", {f"http://127.0.0.1:{port}"})
+                abort_seen.set()
+                if kind == "pause_pending_RST" and count == 1:
+                    await release_abort.wait()
+                if kind == "pause_final_timeout_RST" and count >= 2:
+                    await release_abort.wait()
+                failed = (kind == "pause_failed_ACK_RST" and count == 1) or (
+                    kind == "pause_final_failed_ACK_RST" and count >= 2 and not release_abort.is_set()
+                )
+                status = b"400 Bad Request" if failed else b"200 OK"
+                writer.write(
+                    b"HTTP/1.1 " + status + b"\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: 2\r\nConnection: close\r\n\r\n{}"
+                )
+                await writer.drain()
+                event("abort_error" if failed else "abort_ACK")
+            else:
+                raise AssertionError("unexpected synthetic path")
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            handlers.discard(task)
+            writers.discard(writer)
+
+    server = await asyncio.start_server(handler, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    client = httpx.AsyncClient(trust_env=False, timeout=None)
+    state["abandon_calls"] = 0
+
+    async def abandon(_rid):
+        state["abandon_calls"] += 1
+        if kind == "pause_abandon_failed_RST":
+            raise ConnectionError("synthetic Registry cleanup failure")
+        if kind == "pause_abandon_cancelled_RST":
+            raise asyncio.CancelledError
+
+    class Producer:
+        def request_options(self, **kwargs):
+            return {"rid": "relax-agentic-r3-" + kwargs["request_id"], "return_routed_experts": True}
+
+    class InlineReplay:
+        def register_producer(self, _kinds):
+            return Producer()
+
+        def store(self):
+            return SimpleNamespace(open_response_attempt=AsyncMock(), abandon_response_attempt=abandon)
+
+    async def direct_post(url, payload, **kwargs):
+        kwargs.setdefault("client", client)
+        return await http_utils.post(url, payload, **kwargs)
+
+    monkeypatch.setattr(rt, "post", direct_post)
+    monkeypatch.setattr(rt, "replay_data_manager", InlineReplay())
+    monkeypatch.setattr(rt, "_PAUSE_ABORT_CONFIRM_TIMEOUT_S", 0.08)
+    monkeypatch.setattr(svc, "_SESSION_CLOSE_TIMEOUT_S", 0.15)
+    shard, group, session, ir = _router_recovery_shard()
+    shard.args.agentic_session_lifecycle = False
+    shard._agent_cleanup_tasks = set()
+    shard._trajectory_recorder = svc.ShardTrajectoryRecorder(shard.args, shard_ordinal=0)
+    group.requires_resource_release = True
+    session.process_launch_attempted = True
+    adapter = _backend_adapter(lifecycle_enabled=False)
+    adapter._args.sglang_router_ip, adapter._args.sglang_router_port = "127.0.0.1", port
+    adapter._args.use_rollout_mm_embedding_replay = False
+    adapter._worker_urls = AsyncMock(return_value=[f"http://127.0.0.1:{port}"])
+    adapter._managed_http = client
+    original_abort = adapter.abort_request
+
+    async def observed_abort(*args, **kwargs):
+        try:
+            result = await original_abort(*args, **kwargs)
+        except BaseException:
+            if kwargs.get("retain_request"):
+                failed_ack.set()
+            raise
+        if kwargs.get("retain_request"):
+            event("pause_ACK_observed")
+            ack_seen.set()
+        return result
+
+    adapter.abort_request = observed_abort
+    original_generate = adapter.generate
+
+    async def observed_generate(**kwargs):
+        try:
+            return await original_generate(**kwargs)
+        except BaseException as error:
+            state["original_error_type"] = type(error).__name__
+            state["original_error_notes"] = list(getattr(error, "__notes__", ()))
+            raise
+
+    adapter.generate = observed_generate
+    shard._generation_backend = adapter
+    runner = pause = drop = None
+    try:
+        runner = asyncio.create_task(
+            adapter.generate(
+                input_ids=[300], sampling_params={"max_new_tokens": 8}, session_id="s1", request_id="r1:0"
+            )
+            if direct
+            else shard._run_ir(session, ir)
+        )
+        ir.runner_task = runner
+        await asyncio.wait_for(opened.wait(), 2)
+        if kind.startswith("pause"):
+            pause = asyncio.create_task(
+                adapter.abort_request("r1:0", retain_request=True) if direct else shard.pause_generation()
+            )
+            await asyncio.wait_for(abort_seen.wait(), 2)
+            if kind == "pause_failed_ACK_RST":
+                await asyncio.wait_for(failed_ack.wait(), 2)
+            elif kind != "pause_pending_RST":
+                await asyncio.wait_for(ack_seen.wait(), 2)
+            if kind == "pause_wrong_wire_RST":
+                (attempt,) = adapter._requests.values()
+                attempt.pause_abort_ack_wire_id = "another-wire"
+            if kind == "pause_replaced_before_final_RST":
+                adapter._requests["r1:0"] = rt._BackendAttempt("subsequent-wire", {f"http://127.0.0.1:{port}"})
+        elif kind == "owner_drop_RST":
+            original_drop = shard._drop_group
+
+            async def delayed_drop(g):
+                drop_entered.set()
+                await release_drop.wait()
+                await original_drop(g)
+
+            shard._drop_group = delayed_drop
+            drop = asyncio.create_task(shard.drop_group(group.group_id))
+            await asyncio.wait_for(drop_entered.wait(), 2)
+            assert group.drop_task is not None
+        started = time.monotonic()
+        reset.set()
+        if direct:
+            with pytest.raises(httpx.ReadError):
+                await asyncio.wait_for(runner, 1)
+            state["direct_ReadError"] = True
+            state["subsequent_wire_retained"] = adapter._requests["r1:0"].wire_id == "subsequent-wire"
+        else:
+            await asyncio.wait_for(runner, 1)
+        state.update(
+            runner_elapsed=time.monotonic() - started,
+            fatal_after_runner=isinstance(session.result_cell.payload, RuntimeGroupError),
+            phase_after_runner=session.phase.name,
+            terminal_after_runner=session.result_cell.terminal,
+            queued_after_runner=ir in session.queued_irs,
+            retained_after_runner=bool(adapter._requests),
+            targets_after_runner=sorted(u for a in adapter._requests.values() for u in a.targets),
+            backend_started_after_runner=ir.backend_started,
+        )
+        if kind == "fatal_then_drop_RST":
+            original_failure = session.result_cell.payload
+            drop = asyncio.create_task(shard.drop_group(group.group_id))
+        release_abort.set()
+        release_drop.set()
+        for task in (pause, drop):
+            if task is not None:
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 2)
+        while shard._agent_cleanup_tasks:
+            await asyncio.wait_for(asyncio.gather(*tuple(shard._agent_cleanup_tasks), return_exceptions=True), 2)
+        state.update(
+            final_fatal=isinstance(session.result_cell.payload, RuntimeGroupError),
+            final_dropped=session.result_cell.dropped,
+            physical_credit=bool(group.resource_released_session_ids),
+        )
+        if kind == "fatal_then_drop_RST":
+            assert session.result_cell.payload is original_failure
+        assert state["generation_count"] == 1
+        assert not state["physical_credit"]
+        assert all(w == state["generated_wire"] for w in state["abort_wires"])
+        _READERROR_REAL_TCP_RESULTS.append(state)
+        return state
+    finally:
+        reset.set()
+        release_abort.set()
+        release_drop.set()
+        for task in (runner, pause, drop, *tuple(shard._agent_cleanup_tasks)):
+            if task is not None and not task.done():
+                task.cancel()
+        await asyncio.gather(
+            *(t for t in (runner, pause, drop, *tuple(shard._agent_cleanup_tasks)) if t is not None),
+            return_exceptions=True,
+        )
+        await client.aclose()
+        server.close()
+        await server.wait_closed()
+        for writer in tuple(writers):
+            writer.close()
+        for task in tuple(handlers):
+            task.cancel()
+        await asyncio.gather(*tuple(handlers), return_exceptions=True)
+        if ir.waiter.done() and not ir.waiter.cancelled():
+            ir.waiter.exception()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "active_RST",
+        "pause_ACK_RST",
+        "pause_pending_RST",
+        "pause_499",
+        "owner_drop_RST",
+        "pause_wrong_wire_RST",
+        "pause_failed_ACK_RST",
+        "pause_final_failed_ACK_RST",
+        "pause_final_timeout_RST",
+        "pause_abandon_failed_RST",
+        "pause_abandon_cancelled_RST",
+        "fatal_then_drop_RST",
+        "pause_replaced_before_final_RST",
+        "pause_replaced_during_final_RST",
+    ],
+)
+async def test_real_socket_readerror_owner_arbitration(monkeypatch, kind):
+    import hashlib
+
+    runtime_log = MagicMock(wraps=runtime_mod.logger)
+    service_log = MagicMock(wraps=service_mod.logger)
+    monkeypatch.setattr(runtime_mod, "logger", runtime_log)
+    monkeypatch.setattr(service_mod, "logger", service_log)
+    row = await _real_socket_readerror_case(monkeypatch, kind)
+    benign_pause = kind in {"pause_ACK_RST", "pause_499"}
+    controlled_drop = kind == "owner_drop_RST"
+    if kind.startswith("pause_replaced"):
+        assert row["direct_ReadError"] and row["subsequent_wire_retained"]
+    elif benign_pause:
+        assert not row["fatal_after_runner"] and not row["terminal_after_runner"]
+        assert row["phase_after_runner"] == "ACTIVE" and row["queued_after_runner"]
+        if kind == "pause_ACK_RST":
+            assert len(row["abort_wires"]) == 2
+    elif controlled_drop:
+        assert row["final_dropped"] and not row["final_fatal"]
+    else:
+        assert row["fatal_after_runner"] and row["final_fatal"]
+    if kind in {"pause_final_timeout_RST", "pause_final_failed_ACK_RST"}:
+        assert row["retained_after_runner"] and row["targets_after_runner"]
+        assert row["backend_started_after_runner"]
+        assert row["runner_elapsed"] < 0.8
+    assert row["abandon_calls"] == 1
+    if row["final_fatal"]:
+        call = next(c for c in service_log.warning.call_args_list if c.args[0].startswith("Agentic infra exception"))
+        message = call.args[0] % call.args[1:]
+        assert "request_sha256=" + hashlib.sha256(b"r1:0").hexdigest() in message
+    interrupted = [
+        c for c in runtime_log.info.call_args_list if c.args[0].startswith("Agentic paused transport interrupted")
+    ]
+    assert bool(interrupted) is (kind == "pause_ACK_RST")
+    if interrupted:
+        assert "physical_release_confirmed=false" in interrupted[0].args[0]
+    if kind == "pause_final_timeout_RST":
+        assert "Final paused abort failed: TimeoutError" in row["original_error_notes"]
+        assert row["original_error_type"] == "ReadError"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_failure", ["none", "abandon", "discard", "discard_cancelled"])
+async def test_generation_failure_cleanup_receipt_owns_current_call(monkeypatch, cleanup_failure):
+    from relax.distributed.replay_manager.backend.sglang import (
+        FailureCleanupReceipt,
+        post_generation_request,
+    )
+    from relax.utils import http_utils
+
+    # This is the distinct, reachable meta-present path: a complete real 200
+    # response, then acceptance failure. A transport RST has no received meta.
+    server_tasks = set()
+
+    async def handler(reader, writer):
+        task = asyncio.current_task()
+        server_tasks.add(task)
+        try:
+            header = await reader.readuntil(b"\r\n\r\n")
+            length = next(
+                int(r.split(b":", 1)[1]) for r in header.split(b"\r\n") if r.lower().startswith(b"content-length:")
+            )
+            await reader.readexactly(length)
+            data = b'{"meta_info":{"probe":true}}'
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                + str(len(data)).encode()
+                + b"\r\nConnection: close\r\n\r\n"
+                + data
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            server_tasks.discard(task)
+
+    server = await asyncio.start_server(handler, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    primary = ConnectionError("synthetic acceptance unavailable")
+
+    async def finish(*_args):
+        raise primary
+
+    async def abandon(_rid):
+        if cleanup_failure == "abandon":
+            raise ConnectionError("synthetic abandon unavailable")
+
+    def discard(_meta):
+        if cleanup_failure == "discard":
+            raise ConnectionError("synthetic discard unavailable")
+        if cleanup_failure == "discard_cancelled":
+            raise asyncio.CancelledError
+
+    store = SimpleNamespace(open_response_attempt=AsyncMock(), invoke_async=finish, abandon_response_attempt=abandon)
+    manager = SimpleNamespace(
+        store=lambda: store, register_producer=lambda _kinds: SimpleNamespace(discard_response=discard)
+    )
+    receipt = FailureCleanupReceipt(confirmed=True)  # Stale success must be reset.
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=2) as client:
+
+            async def real_post(url, payload, **kwargs):
+                return await http_utils.post(url, payload, client=client, **kwargs)
+
+            with pytest.raises(ConnectionError) as info:
+                await post_generation_request(
+                    manager,
+                    real_post,
+                    f"http://127.0.0.1:{port}/generate",
+                    {"rid": "relax-agentic-r3-receipt", "return_routed_experts": True},
+                    headers=None,
+                    fail_fast_no_workers=False,
+                    failure_cleanup=receipt,
+                )
+        assert info.value is primary
+        assert receipt.confirmed is (cleanup_failure == "none")
+    finally:
+        server.close()
+        await server.wait_closed()
+        for task in tuple(server_tasks):
+            task.cancel()
+        await asyncio.gather(*tuple(server_tasks), return_exceptions=True)

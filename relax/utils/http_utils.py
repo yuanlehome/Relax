@@ -238,6 +238,8 @@ def terminate_process(process: multiprocessing.Process, timeout: float = 1.0) ->
 
 
 _http_client: httpx.AsyncClient | None = None
+# Explicit policies belong to the client created here, never a replacement global.
+_http_client_keepalive_policy: tuple[httpx.AsyncClient, int | None] | None = None
 _client_concurrency: int = 0
 
 # Optional Ray-based distributed POST dispatch
@@ -319,19 +321,36 @@ async def _post_with_error_envelope(
         return error.response.status_code, error.response.text
 
 
-def init_http_client(args):
-    """Initialize HTTP client and optionally enable distributed POST via
-    Ray."""
-    global _http_client, _client_concurrency, _distributed_post_enabled
+def init_http_client(args, *, max_keepalive_connections: int | None = None):
+    """Initialize the shared client; explicit keepalive policy must precede
+    use.
+
+    None retains the HTTPX/httpcore default. An existing client is never
+    closed, replaced, or mutated to satisfy a different explicit policy.
+    """
+    global _http_client, _http_client_keepalive_policy, _client_concurrency, _distributed_post_enabled
     if not args.rollout_num_gpus:
         return
+    if max_keepalive_connections is not None:
+        if type(max_keepalive_connections) is not int or max_keepalive_connections < 0:
+            raise ValueError("max_keepalive_connections must be a nonnegative integer or None")
+        if _http_client is not None and (
+            _http_client.is_closed
+            or _http_client_keepalive_policy is None
+            or _http_client_keepalive_policy[0] is not _http_client
+            or _http_client_keepalive_policy[1] != max_keepalive_connections
+        ):
+            raise RuntimeError("HTTP client keepalive policy must be selected before client initialization")
 
     _client_concurrency = args.sglang_server_concurrency * args.rollout_num_gpus // args.rollout_num_gpus_per_engine
     if _http_client is None:
         _http_client = httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=_client_concurrency),
+            limits=httpx.Limits(
+                max_connections=_client_concurrency, max_keepalive_connections=max_keepalive_connections
+            ),
             timeout=httpx.Timeout(None),
         )
+        _http_client_keepalive_policy = (_http_client, max_keepalive_connections)
 
     # Optionally initialize distributed POST via Ray without changing interfaces
     if args.use_distributed_post:

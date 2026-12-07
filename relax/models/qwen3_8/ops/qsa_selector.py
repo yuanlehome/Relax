@@ -192,7 +192,7 @@ def score_topk_pack(scores: Tensor, positions: Tensor, ratio: int, dim: int, k: 
     if k == 0:
         output.zero_()
         return
-    _score_topk_pack_kernel[(rows,)](
+    arguments = (
         scores,
         positions,
         output,
@@ -203,9 +203,19 @@ def score_topk_pack(scores: Tensor, positions: Tensor, ratio: int, dim: int, k: 
         k,
         max(8, triton.next_power_of_2(columns)),
         triton.next_power_of_2(output.shape[1]),
-        num_warps=4 if columns <= 8192 else (8 if columns <= 16384 else 16),
-        enable_fp_fusion=False,
     )
+    launch_options = {
+        "num_warps": 4 if columns <= 8192 else (8 if columns <= 16384 else 16),
+        "enable_fp_fusion": False,
+    }
+    compiled = _score_topk_pack_kernel.warmup(*arguments, grid=(rows,), **launch_options)
+    if compiled.module is None:
+        # CUDA binary loading bypasses the Torch allocator's OOM cache recovery.
+        # Return unused cached blocks before a cold load; live tensors and hot
+        # specializations keep their existing allocations and execution path.
+        with torch.cuda.device(scores.device):
+            torch.cuda.empty_cache()
+    _score_topk_pack_kernel[(rows,)](*arguments, **launch_options)
 
 
 @triton.jit(do_not_specialize=["k", "nbytes", "word_count"])

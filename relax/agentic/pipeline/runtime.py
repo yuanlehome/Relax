@@ -40,7 +40,7 @@ from relax.agentic.profile import mark_sample_agentic_event
 from relax.agentic.session.state import check_messages
 from relax.agentic.startup_metrics import aggregate_first_request_metrics
 from relax.distributed.replay_manager import replay_data_manager, rollout_kinds
-from relax.distributed.replay_manager.backend.sglang import post_generation_request
+from relax.distributed.replay_manager.backend.sglang import FailureCleanupReceipt, post_generation_request
 from relax.engine.rollout import on_policy_distillation as opd
 from relax.utils.agentic_obs.records import utc_now
 from relax.utils.async_utils import finish_before_cancellation
@@ -67,6 +67,75 @@ from relax.utils.types import Sample
 
 logger = get_logger(__name__)
 _CLEANUP_GRACE_S = 5.0
+# Match the Session close control deadline without importing its owner module.
+_PAUSE_ABORT_CONFIRM_TIMEOUT_S = 2.0
+
+
+def _safe_exception_provenance(error: BaseException) -> dict[str, Any]:
+    """Return bounded source-only diagnostics without exception values or
+    locals."""
+    try:
+        pending = [error]
+        indices = {id(error): 0}
+        nodes: list[dict[str, Any]] = []
+        exceptions_truncated = False
+        for current in pending:
+            frames: list[dict[str, Any]] = []
+            traceback_seen: set[int] = set()
+            tb = BaseException.__getattribute__(current, "__traceback__")
+            scanned = 0
+            while tb is not None and id(tb) not in traceback_seen and scanned < 256:
+                traceback_seen.add(id(tb))
+                code = tb.tb_frame.f_code
+                frames.append(
+                    {
+                        "file": code.co_filename[:1024],
+                        "line": tb.tb_lineno,
+                        "function": code.co_name[:256],
+                    }
+                )
+                frames = frames[-16:]
+                scanned += 1
+                tb = tb.tb_next
+            node: dict[str, Any] = {
+                "id": indices[id(current)],
+                "type": (type(current).__module__ + "." + type(current).__qualname__)[:512],
+                "frames": frames,
+                "frames_truncated": scanned > 16 or tb is not None,
+                "traceback_scan_truncated": tb is not None,
+                "suppress_context": bool(BaseException.__getattribute__(current, "__suppress_context__")),
+                "edges": [],
+            }
+            for relation, attribute in (("cause", "__cause__"), ("context", "__context__")):
+                linked = BaseException.__getattribute__(current, attribute)
+                if linked is None:
+                    continue
+                repeated = id(linked) in indices
+                truncated = not repeated and len(pending) >= 8
+                if truncated:
+                    exceptions_truncated = True
+                elif not repeated:
+                    indices[id(linked)] = len(pending)
+                    pending.append(linked)
+                node["edges"].append(
+                    {
+                        "relation": relation,
+                        "to": None if truncated else indices[id(linked)],
+                        "already_seen": repeated,
+                        "truncated": truncated,
+                    }
+                )
+            nodes.append(node)
+        return {
+            "schema": "safe-exception-provenance-v1",
+            "root": 0,
+            "nodes": nodes,
+            "exceptions_truncated": exceptions_truncated,
+            "limits": {"exceptions": 8, "frames_per_exception": 16, "traceback_scan": 256},
+        }
+    except BaseException:
+        # Diagnostic inspection must not replace the original exception.
+        return {"schema": "safe-exception-provenance-v1", "inspection_failed": True}
 
 
 def _http_failure_metadata(error: httpx.HTTPStatusError) -> tuple[str, str]:
@@ -583,6 +652,8 @@ class _BackendAttempt:
     wire_id: str
     targets: set[str]
     send_done: asyncio.Event = field(default_factory=asyncio.Event)
+    pause_abort_ack_wire_id: str | None = None
+    final_abort_ack_wire_id: str | None = None
 
 
 class SGLangBackendAdapter:
@@ -593,7 +664,8 @@ class SGLangBackendAdapter:
         self._session_lifecycle = args.agentic_session_lifecycle
         if getattr(args, "router_decode_policy", None) == "session_least_load" and not self._session_lifecycle:
             raise ValueError("session_least_load requires agentic_session_lifecycle for binding cleanup")
-        init_http_client(args)
+        # This adapter is constructed by AgenticSessionShard, before routed generation.
+        init_http_client(args, max_keepalive_connections=0)
         self._native_replay = None
         if replay_dir := getattr(args, "agentic_native_replay_dir", None):
             from relax.agentic.native_replay import NativeReplayRecorder
@@ -606,7 +678,10 @@ class SGLangBackendAdapter:
         self._session_endpoints: dict[str, set[str]] = {}
         # Worker discovery and cleanup must not queue behind routed generation.
         # Managed generation also uses this client and is already bounded by request permits.
-        self._managed_http = httpx.AsyncClient(timeout=None, limits=httpx.Limits(max_connections=None))
+        self._managed_http = httpx.AsyncClient(
+            timeout=None, limits=httpx.Limits(max_connections=None, max_keepalive_connections=0)
+        )
+        logger.info("Agentic backend HTTP policy initialized generation_keepalive=0 managed_keepalive=0")
         self.tokenizer = self._resources.tokenizer
         self.compiler = SGLangMessageCompiler(
             tokenizer=self._resources.tokenizer,
@@ -685,6 +760,8 @@ class SGLangBackendAdapter:
         )
         started = time.monotonic()
         attempt = _BackendAttempt(payload["rid"], {engine_url} if engine_url else set())
+        if request_id in self._requests:
+            raise RuntimeError("Backend request ID still has an owned attempt")
         self._requests[request_id] = attempt
 
         async def post_to_router(url: str, payload: dict, **kwargs: Any) -> dict:
@@ -698,14 +775,55 @@ class SGLangBackendAdapter:
                     self._requests.pop(request_id, None)
                 raise
 
+        failure_cleanup = FailureCleanupReceipt()
+        transport_read_error: httpx.ReadError | None = None
+
+        async def post_attempt(url: str, payload: dict, **kwargs: Any) -> dict:
+            nonlocal transport_read_error
+            try:
+                return await (self._managed_post if engine_url else post_to_router)(url, payload, **kwargs)
+            except httpx.TransportError as error:
+                if isinstance(error, httpx.ReadError):
+                    transport_read_error = error
+                # Only source frames/types and a credential-free authority; never payload, headers or error text.
+                import hashlib
+                import traceback
+
+                parsed = httpx.URL(url)
+                trace = [
+                    {"file": frame.filename, "line": frame.lineno, "function": frame.name}
+                    for frame in traceback.extract_tb(error.__traceback__)
+                ]
+                causes, seen, cause = [], set(), error
+                while cause is not None and id(cause) not in seen and len(causes) < 8:
+                    seen.add(id(cause))
+                    causes.append(type(cause).__module__ + "." + type(cause).__qualname__)
+                    cause = cause.__cause__ or cause.__context__
+                logger.warning(
+                    "Agentic generation transport error request_sha256=%s wire_sha256=%s "
+                    "authority=%s origin=%s error_module=%s error_type=%s pause_control_ack=%s trace=%s causes=%s exception_provenance=%s",
+                    hashlib.sha256(request_id.encode()).hexdigest(),
+                    hashlib.sha256(attempt.wire_id.encode()).hexdigest(),
+                    f"{parsed.scheme}://{parsed.host}:{parsed.port}",
+                    "managed_generate" if engine_url else "router_generate",
+                    type(error).__module__,
+                    type(error).__qualname__,
+                    attempt.pause_abort_ack_wire_id == attempt.wire_id,
+                    trace,
+                    causes,
+                    _safe_exception_provenance(error),
+                )
+                raise
+
         try:
             output = await post_generation_request(
                 replay_data_manager,
-                self._managed_post if engine_url else post_to_router,
+                post_attempt,
                 f"{engine_url or self._router_url}/generate",
                 payload,
                 headers=headers,
                 fail_fast_no_workers=fail_fast_no_workers,
+                failure_cleanup=failure_cleanup,
             )
         except httpx.HTTPStatusError as error:
             if recorder is not None:
@@ -737,6 +855,48 @@ class SGLangBackendAdapter:
                     elapsed=time.monotonic() - started,
                 )
             raise
+        except httpx.ReadError as error:
+            if recorder is not None:
+                recorder.record_exception(capture_seq, error, elapsed_s=time.monotonic() - started)
+            if (
+                error is not transport_read_error
+                or not failure_cleanup.confirmed
+                or self._requests.get(request_id) is not attempt
+                or attempt.pause_abort_ack_wire_id != attempt.wire_id
+            ):
+                raise
+            # The response transport settled. A pause ACK may have preceded dispatch;
+            # retain the exact wire until a second, final abort has been acknowledged.
+            attempt.send_done.set()
+            try:
+                await finish_before_cancellation(
+                    asyncio.wait_for(self.abort_request(request_id), _PAUSE_ABORT_CONFIRM_TIMEOUT_S),
+                    "final-paused-abort:" + request_id,
+                )
+            except Exception as cleanup_error:
+                error.add_note("Final paused abort failed: " + type(cleanup_error).__name__)
+                raise error from cleanup_error
+            if attempt.final_abort_ack_wire_id != attempt.wire_id or self._requests.get(request_id) is not None:
+                raise
+            import hashlib
+
+            parsed = httpx.URL(engine_url or self._router_url)
+            logger.info(
+                "Agentic paused transport interrupted request_sha256=%s wire_sha256=%s "
+                "authority=%s origin=%s logical_cleanup_protocol_completed=true "
+                "final_control_ack=true physical_release_confirmed=false",
+                hashlib.sha256(request_id.encode()).hexdigest(),
+                hashlib.sha256(attempt.wire_id.encode()).hexdigest(),
+                f"{parsed.scheme}://{parsed.host}:{parsed.port}",
+                "managed_generate" if engine_url else "router_generate",
+            )
+            return BackendGenerateResult(
+                new_tokens=[],
+                new_log_probs=[],
+                finish_type="abort",
+                meta_info={},
+                elapsed=time.monotonic() - started,
+            )
         except BaseException as error:
             if recorder is not None:
                 recorder.record_exception(capture_seq, error, elapsed_s=time.monotonic() - started)
@@ -897,8 +1057,9 @@ class SGLangBackendAdapter:
             # The worker also ACKs an unknown RID. An ACK sent before /generate settled
             # cannot rule out later dispatch, even when every discovered worker replied.
             final = attempt.send_done.is_set() and not retain_request
+            control_targets = tuple(sorted(targets))
             outcomes = await asyncio.gather(
-                *(abort(url, final=final) for url in sorted(targets)), return_exceptions=True
+                *(abort(url, final=final) for url in control_targets), return_exceptions=True
             )
             if self._requests.get(request_id) is not attempt:
                 return
@@ -906,8 +1067,12 @@ class SGLangBackendAdapter:
                 if isinstance(outcome, BaseException):
                     raise outcome
             if retain_request:
+                if control_targets:
+                    attempt.pause_abort_ack_wire_id = attempt.wire_id
                 return
             if final:
+                if control_targets:
+                    attempt.final_abort_ack_wire_id = attempt.wire_id
                 self._requests.pop(request_id)
                 return
             try:

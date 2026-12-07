@@ -419,6 +419,14 @@ class SGLangProducer(Producer):
             raise
 
 
+@dataclass
+class FailureCleanupReceipt:
+    """Per-call confirmation that the failure cleanup protocol completed
+    without error."""
+
+    confirmed: bool = False
+
+
 async def post_generation_request(
     manager: ReplayManager,
     post: Callable,
@@ -428,6 +436,7 @@ async def post_generation_request(
     headers: dict | None,
     fail_fast_no_workers: bool,
     retry_after_no_workers: bool = False,
+    failure_cleanup: FailureCleanupReceipt | None = None,
 ) -> dict:
     """Keep response leases with the attempt until the receiver has its
     manifest."""
@@ -438,10 +447,17 @@ async def post_generation_request(
 
     from .mm_sglang import ATTEMPT_PREFIX, META_FIELD
 
+    if failure_cleanup is not None:
+        failure_cleanup.confirmed = False
     rid = payload.get("rid", "")
     agentic_routes = rid.startswith(AGENTIC_R3_REQUEST_PREFIX) and payload.get("return_routed_experts")
     if not agentic_routes and not rid.startswith((ATTEMPT_PREFIX, ROUTE_ATTEMPT_PREFIX)):
-        return await post(url, payload, headers=headers, fail_fast_no_workers=fail_fast_no_workers)
+        try:
+            return await post(url, payload, headers=headers, fail_fast_no_workers=fail_fast_no_workers)
+        except BaseException:
+            if failure_cleanup is not None:
+                failure_cleanup.confirmed = True
+            raise
 
     if retry_after_no_workers:
         # The previous registry close may still be in flight after the router's 503.
@@ -472,16 +488,21 @@ async def post_generation_request(
         )
         return output
     except BaseException as error:
+        cleanup_confirmed = True
         try:
             await finish_before_cancellation(store.abandon_response_attempt(rid), "close-replay-attempt")
         except (Exception, asyncio.CancelledError) as cleanup:
+            cleanup_confirmed = False
             error.add_note(f"Replay attempt {rid} cleanup failed: {cleanup!r}")
         # Acceptance may have committed just before its waiter was cancelled.
         if meta:
             try:
                 manager.register_producer({"mm_embedding"}).discard_response(meta)
-            except Exception as cleanup:
+            except (Exception, asyncio.CancelledError) as cleanup:
+                cleanup_confirmed = False
                 error.add_note(f"Replay response cleanup failed: {cleanup!r}")
+        if failure_cleanup is not None:
+            failure_cleanup.confirmed = cleanup_confirmed
         raise
 
 
