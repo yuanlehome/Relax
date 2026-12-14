@@ -415,6 +415,9 @@ async def test_first_ir_timeout_drops_group_and_releases_capacity(monkeypatch, m
         assert await asyncio.wait_for(h.runtime.collect_group(stream), 2) is None
         assert any(s.observation.failure[0] == "agent_startup_timeout" for s in sessions if s.observation.failure)
         assert h.runtime.resident_group_count == 0
+        # Logical capacity is returned before Shard cleanup finishes discarding siblings.
+        await eventually(lambda: all(session.result_cell.terminal for session in sessions))
+        assert all(not h.processes[session.session_id].cleanup.is_set() for session in sessions)
         metrics = await h.runtime.collect_first_request_metrics()
         assert metrics["agentic/startup/first_ir_timeout_count"] >= 1
         assert metrics["agentic/startup/first_ir_waiting_count"] == 0
