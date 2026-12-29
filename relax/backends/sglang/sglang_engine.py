@@ -2278,6 +2278,9 @@ class GenRMEngine(SGLangEngine):
     specific arguments (model path, GPU count, sampling parameters, etc.).
     """
 
+    _genrm_relay = None
+    _judge_timeout = 3600
+
     def init(self, dist_init_addr, port, nccl_port, host=None, disaggregation_bootstrap_port=None):
         """Initialize the genRM engine with genrm-specific arguments."""
         self._isolate_policy_config()
@@ -2285,7 +2288,7 @@ class GenRMEngine(SGLangEngine):
         self.router_port = 0
         self._skip_router_registration = True
         # Memory-history dumps fan out through the rollout router, which the
-        # judge never joins (it stays reachable through its manager only), so
+        # judge never joins (it has its own GenRM router), so
         # recording would carry the stacks="all" overhead to the end of the
         # job without any dump ever landing. Teachers get the same treatment
         # in build_teacher_engine_args().
@@ -2327,11 +2330,47 @@ class GenRMEngine(SGLangEngine):
         self.node_rank = server_args_dict["node_rank"]
         self.server_host = server_args_dict["host"]  # with [] if ipv6
         self.server_port = server_args_dict["port"]
+        self._judge_model = server_args_dict.get("served_model_name") or server_args_dict.get("model_path")
+        self._judge_dp = server_args_dict.get("attn_dp_size", 1)
+        self._judge_api_key = server_args_dict.get("api_key")
+        router_config = (self.args.genrm_engine_config or {}).get("router_config", {})
+        self._judge_timeout = router_config.get("request_timeout_secs", 1800) + 30
 
         if self.args.rollout_external:
             self._init_external(server_args_dict, external_engine_need_check_fields=external_engine_need_check_fields)
         else:
             self._init_normal(server_args_dict, apply_policy_load_plan=False)
+
+    def get_genrm_worker(self, router_key: str) -> tuple[str, str, str, int]:
+        """Start one authenticated relay per HTTP head, never on TP followers."""
+        from relax.backends.sglang.genrm_router import start_managed_relay
+
+        engine_url = self.get_url()
+        if engine_url is None:
+            raise RuntimeError("A GenRM follower cannot serve HTTP")
+        if not self._judge_model:
+            raise RuntimeError("GenRM routing requires a served model name or model path")
+        if self._genrm_relay is None:
+            self._genrm_relay, self._relay_url = run(
+                start_managed_relay(
+                    self.server_host,
+                    engine_url,
+                    dp_size=self._judge_dp,
+                    api_key=router_key,
+                    engine_key=self._judge_api_key,
+                    model=self._judge_model,
+                    timeout=self._judge_timeout,
+                )
+            )
+        return self._relay_url, engine_url, self._judge_model, self._judge_dp
+
+    def shutdown(self) -> None:
+        try:
+            if self._genrm_relay is not None:
+                run(self._genrm_relay.cleanup())
+                self._genrm_relay = None
+        finally:
+            super().shutdown()
 
     def _isolate_policy_config(self) -> None:
         """Keep policy launch hooks and model settings out of an independently
@@ -2622,7 +2661,7 @@ def _compute_genrm_server_args(
     # not recognized by the installed SGLang ServerArgs are dropped with a
     # warning rather than causing a TypeError at ServerArgs(**kwargs).
     for key, value in engine_config.items():
-        if key in ("env_vars", "inherit_rollout_config"):
+        if key in ("env_vars", "inherit_rollout_config", "router_config"):
             continue
         if key not in server_arg_fields:
             logger.info(

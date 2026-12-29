@@ -16,16 +16,26 @@ builtin ``ConnectionError``, so it has to be listed explicitly.
 
 from __future__ import annotations
 
+import asyncio
+import socket
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from urllib.parse import urlsplit
 
+import httpx
 import pytest
 import requests
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 
 try:
     import ray
 
+    from relax.backends.sglang import genrm_router
+    from relax.backends.sglang.sglang_engine import GenRMEngine
     from relax.distributed.ray.genrm import GenRMManager, _is_engine_dead
+    from relax.distributed.ray.multi_engine_manager import MultiEngineManager
 
     HAS_DEPS = True
 except ImportError:
@@ -204,3 +214,258 @@ def test_genrm_extra_env_vars_unset_leaves_engine_env_alone(monkeypatch):
     env = manager._build_engine_env_vars()
     assert "SGLANG_NPU_SLEEP_COMM" not in env
     assert env["SGLANG_MEMORY_SAVER_CUDA_GRAPH"] == "true"
+
+
+def _local_manager(monkeypatch):
+    manager = object.__new__(GenRMManager.__ray_metadata__.modified_class)
+    MultiEngineManager.__init__(
+        manager, None, num_slots=4, nodes_per_engine=2, engine_actor_cls=GenRMEngine, skip_init=True
+    )
+    manager._router = genrm_router.ManagedGenRMRouter()
+    monkeypatch.setattr(genrm_router, "get_host_info", lambda: ("localhost", "127.0.0.1"))
+    monkeypatch.setattr(ray, "get", lambda value, **kwargs: value)
+    monkeypatch.setattr(ray, "kill", lambda actor: None)
+    return manager
+
+
+@pytest.mark.parametrize("other_model,other_dp", [("wrong", 2), ("judge", 1)])
+def test_router_rejects_incompatible_heads(monkeypatch, other_model, other_dp):
+    manager = _local_manager(monkeypatch)
+    with pytest.raises(RuntimeError, match="No GenRM engines"):
+        manager.get_genrm_route()
+
+    def head(model, dp):
+        return SimpleNamespace(get_genrm_worker=SimpleNamespace(remote=lambda key: ("relay", "engine", model, dp)))
+
+    manager.all_engines = [head("judge", 2), object(), head(other_model, other_dp), object()]
+    with pytest.raises(RuntimeError, match="must agree"):
+        manager.get_genrm_route()
+    assert not manager._router.running
+    manager._onloaded = False
+    with pytest.raises(RuntimeError, match="offloaded"):
+        manager.get_genrm_route()
+
+
+@pytest.mark.asyncio
+async def test_native_router_rebuilds_from_live_heads(monkeypatch):
+    """Run the native router and real GenRM relays. Only Ray RPCs and inference are local stand-ins."""
+    manager = _local_manager(monkeypatch)
+    received = []
+
+    def backend():
+        async def info(request):
+            return web.json_response(
+                {
+                    "served_model_name": "judge",
+                    "model_path": "judge",
+                    "dp_size": 2,
+                    "tp_size": 2,
+                    "is_generation": True,
+                }
+            )
+
+        async def generate(request):
+            received.append((request.path, await request.json(), request.headers))
+            return web.json_response({"model": "judge", "text": "ok", "choices": [{"message": {"content": "ok"}}]})
+
+        app = web.Application()
+        app.router.add_get("/{info}", info)
+        app.router.add_post("/generate", generate)
+        app.router.add_post("/v1/chat/completions", generate)
+        return TestServer(app)
+
+    def group(server):
+        head = object.__new__(GenRMEngine)
+        head.args = SimpleNamespace(rollout_external=True)
+        head.node_rank = 0
+        head.server_host, head.server_port = server.host, server.port
+        head._judge_model, head._judge_dp, head._judge_api_key = "judge", 2, "engine-test"
+        # Any discovery call on the compute-only follower would fail.
+        return [
+            SimpleNamespace(
+                get_genrm_worker=SimpleNamespace(remote=head.get_genrm_worker),
+                shutdown=SimpleNamespace(remote=head.shutdown),
+            ),
+            SimpleNamespace(shutdown=SimpleNamespace(remote=lambda: None)),
+        ]
+
+    async with (
+        backend() as first,
+        backend() as old,
+        backend() as new,
+        httpx.AsyncClient(trust_env=False, timeout=10) as client,
+    ):
+        manager.all_engines = group(first) + group(old)
+        try:
+            route = await asyncio.to_thread(manager.get_genrm_route)
+            assert route is manager.get_genrm_route()
+            assert route.engine_urls == (str(first.make_url("/")).rstrip("/"), str(old.make_url("/")).rstrip("/"))
+            response = await client.post(
+                route.url + "/generate",
+                json={
+                    "rid": "chunk1",
+                    "input_ids": [5, 6],
+                    "sampling_params": {"max_new_tokens": 2},
+                    "return_logprob": True,
+                },
+                headers=route.headers(),
+            )
+            assert response.json()["text"] == "ok"
+            path, data, headers = received.pop()
+            assert path == "/generate" and data["input_ids"] == [5, 6] and data["return_logprob"]
+            assert data["rid"] == "chunk1"
+            assert data["routed_dp_rank"] in (0, 1) and "data_parallel_rank" not in data
+            assert headers["Authorization"] == "Bearer engine-test"
+
+            await asyncio.to_thread(manager._retire_engines, [3])
+            assert not manager._router.running
+            degraded = await asyncio.to_thread(manager.get_genrm_route)
+            assert degraded.engine_urls == route.engine_urls[:1]
+
+            def rebuild(ranks):
+                assert ranks == [2, 3]
+                manager.all_engines[2:] = group(new)
+
+            monkeypatch.setattr(manager, "_init_engines", rebuild)
+            await asyncio.to_thread(manager.onload)
+            restored = manager.get_genrm_route()
+            assert restored.url == route.url == degraded.url
+            assert restored.engine_urls == (route.engine_urls[0], str(new.make_url("/")).rstrip("/"))
+            parts = [
+                {"type": "image_url", "image_url": {"url": "https://example.org/sample.png"}},
+                {"type": "text", "text": "score"},
+            ]
+            response = await client.post(
+                route.url + "/v1/chat/completions",
+                json={"model": "judge", "messages": [{"role": "user", "content": parts}]},
+                headers=route.headers(),
+            )
+            assert response.json()["choices"][0]["message"]["content"] == "ok"
+            path, data, headers = received.pop()
+            assert path == "/v1/chat/completions" and data["messages"][0]["content"] == parts
+            assert headers["X-Data-Parallel-Rank"] in ("0", "1")
+            assert "data_parallel_rank" not in data and "routed_dp_rank" not in data
+        finally:
+            await asyncio.to_thread(manager.shutdown)
+        assert not manager._router.running and manager._router.route is None
+
+
+@pytest.mark.asyncio
+async def test_cached_route_isolated_on_offload_and_recovers_after_port_reuse(monkeypatch):
+    from fastapi import HTTPException
+
+    from relax.components.genrm import GenRM, _RouteCache
+
+    manager = _local_manager(monkeypatch)
+    manager.nodes_per_engine = 1
+    generated = []
+
+    async def info(request):
+        return web.json_response(
+            {"model_path": "judge", "served_model_name": "judge", "dp_size": 1, "tp_size": 1, "is_generation": True}
+        )
+
+    async def generate(request):
+        data = await request.json()
+        generated.append(data["input_ids"])
+        return web.json_response({"text": "ok"})
+
+    app = web.Application()
+    app.router.add_get("/{info}", info)
+    app.router.add_post("/generate", generate)
+    async with TestServer(app) as server, httpx.AsyncClient(trust_env=False, timeout=5) as client:
+        head = object.__new__(GenRMEngine)
+        head.args = SimpleNamespace(rollout_external=True)
+        head.node_rank = 0
+        head.server_host, head.server_port = server.host, server.port
+        head._judge_model, head._judge_dp, head._judge_api_key = "judge", 1, None
+        events = []
+
+        def release():
+            events.append(("release", manager._router.running))
+
+        manager.all_engines = [
+            SimpleNamespace(
+                get_genrm_worker=SimpleNamespace(remote=head.get_genrm_worker),
+                shutdown=SimpleNamespace(remote=head.shutdown),
+                release_memory_occupation=SimpleNamespace(remote=release),
+                resume_memory_occupation=SimpleNamespace(
+                    remote=lambda **kwargs: events.append(("resume", manager._router.running))
+                ),
+            )
+        ]
+        judge = object.__new__(GenRM.func_or_class.__mro__[1])
+        judge._routes = {"judge": _RouteCache()}
+        judge.genrm_managers = {
+            "judge": SimpleNamespace(
+                get_genrm_route=SimpleNamespace(remote=AsyncMock(side_effect=manager.get_genrm_route))
+            )
+        }
+        judge._http_client = client
+
+        async def score():
+            return await judge._post_generation(
+                "judge", "/generate", {"input_ids": [7], "sampling_params": {"max_new_tokens": 1}}
+            )
+
+        try:
+            route = await asyncio.to_thread(manager.get_genrm_route)
+            assert await score() == {"text": "ok"}
+            await asyncio.to_thread(manager.offload)
+            assert events == [("release", False)]
+            assert not manager._router.running
+            with pytest.raises(HTTPException) as error:
+                await score()
+            assert error.value.status_code == 503
+            assert generated == [[7]]
+            with socket.socket() as occupied:
+                occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                occupied.bind(("127.0.0.1", urlsplit(route.url).port))
+                occupied.listen()
+                await asyncio.to_thread(manager.onload)
+                assert manager.get_genrm_route().url != route.url
+                assert await score() == {"text": "ok"}
+            assert generated == [[7], [7]]
+            assert events == [("release", False), ("resume", False)]
+        finally:
+            await asyncio.to_thread(manager.shutdown)
+
+
+@pytest.mark.asyncio
+async def test_native_router_serves_a_valid_request_after_repeated_bad_inputs(monkeypatch):
+    manager = _local_manager(monkeypatch)
+    router = manager._router
+
+    async def info(request):
+        return web.json_response(
+            {"served_model_name": "judge", "model_path": "judge", "dp_size": 1, "tp_size": 1, "is_generation": True}
+        )
+
+    async def generate(request):
+        if (await request.json())["input_ids"] == [0]:
+            return web.json_response({"error": "too long"}, status=400)
+        return web.json_response({"text": "ok"})
+
+    app = web.Application()
+    app.router.add_get("/{info}", info)
+    app.router.add_post("/generate", generate)
+    async with TestServer(app) as server, httpx.AsyncClient(trust_env=False, timeout=5) as client:
+        url = str(server.make_url("/")).rstrip("/")
+        relay, worker = await genrm_router.start_managed_relay(
+            "127.0.0.1", url, dp_size=1, api_key=router.api_key, engine_key=None, model="judge"
+        )
+        try:
+            route = await asyncio.to_thread(
+                router.start, [worker], model="judge", dp_size=1, engine_urls=(url,), timeout=25
+            )
+            for token, expected in [(0, 400)] * 11 + [(1, 200)]:
+                response = await client.post(
+                    route.url + "/generate",
+                    json={"input_ids": [token], "sampling_params": {"max_new_tokens": 1}},
+                    headers=route.headers(),
+                )
+                assert response.status_code == expected
+            assert response.json()["text"] == "ok"
+        finally:
+            await asyncio.to_thread(router.stop)
+            await relay.cleanup()

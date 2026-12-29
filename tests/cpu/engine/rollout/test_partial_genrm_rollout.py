@@ -12,6 +12,7 @@ import httpx
 import pytest
 from aiohttp import web
 
+from relax.backends.sglang.genrm_router import GenRMRoute
 from relax.engine.rewards import RewardExecutor
 from relax.engine.rollout import partial_genrm, sglang_rollout
 from relax.engine.rollout.partial_genrm import PartialGenRM
@@ -58,7 +59,11 @@ async def test_partial_genrm_rollout_resumes_reward_without_regenerating_policy(
         decode=lambda ids, **kwargs: "".join({1: "pre", 2: "fix"}[i] for i in ids),
         custom_rm_path=None,
     )
-    monkeypatch.setattr(state.partial_genrm, "_get_engine_urls", AsyncMock(return_value=["http://judge"]))
+    monkeypatch.setattr(
+        state.partial_genrm,
+        "_get_route",
+        AsyncMock(return_value=GenRMRoute("http://router", "judge", ("http://judge",), "test")),
+    )
     monkeypatch.setattr(sglang_rollout, "GenerateState", lambda args: state)
     monkeypatch.setattr(sglang_rollout.opd, "is_teacher_routing_enabled", lambda *args, **kwargs: False)
     monkeypatch.setattr(sglang_rollout.opd, "is_opd_enabled", lambda *args, **kwargs: False)
@@ -180,7 +185,7 @@ async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkey
         abort_event=asyncio.Event(), aborted=False, evaluating=0, protected_pendings=set(), pendings=set()
     )
     helper = PartialGenRM(args, state)
-    helper.engine_urls["__default__"] = [base]
+    helper.routes["__default__"] = GenRMRoute(base, "judge", (base,), "test")
     helper.tokenizers["__default__"] = SimpleNamespace(
         apply_chat_template=lambda *args, **kwargs: [10], eos_token_id=99
     )
@@ -217,7 +222,7 @@ async def test_partial_genrm_abort_does_not_wait_for_generation_transport(monkey
         state.pendings.update(tasks)
         try:
             await asyncio.wait_for(entered.wait(), timeout=3)
-            assert helper.active[base] == 2
+            assert list(helper.active.values()) == [(base,), (base,)]
             carried, protected = await asyncio.wait_for(sglang_rollout.abort(args, 1), timeout=3)
             assert len(carried) == 2 and not protected
             assert all(sample.status == Sample.Status.ABORTED and sample.abort_count == 1 for sample in samples)

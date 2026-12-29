@@ -93,6 +93,45 @@ def use_response_only_fp32_logits(args: Namespace) -> bool:
     )
 
 
+def prepare_response_indices(args: Namespace, batch: RolloutBatch) -> None:
+    """Plan masked GRPO scoring once per batch, before forward iterators reorder samples."""
+    if (
+        not use_response_only_fp32_logits(args)
+        or args.context_parallel_size != 1
+        or args.allgather_cp
+        or getattr(args, "dynamic_context_parallel", False)
+        or args.use_rollout_sampling_replay
+        or args.use_rollout_logprobs
+        or args.use_rollout_entropy
+        or args.get_mismatch_metrics
+        or args.use_opsm
+        or args.custom_tis_function_path
+        or args.custom_pg_loss_reducer_function_path
+        or args.kl_coef
+        or Envs.RELAX_GRPO_CHUNKED_LM_HEAD
+    ):
+        return
+    masks = batch.get("loss_masks")
+    if not masks or not all(
+        isinstance(m, torch.Tensor) and m.numel() == r < n
+        for m, r, n in zip(masks, batch["response_lengths"], batch["total_lengths"], strict=True)
+    ):
+        return
+
+    # One host transfer per batch. A per-microbatch device nonzero would synchronize the stream.
+    sizes = [mask.numel() for mask in masks]
+    flat = torch.cat([mask.reshape(-1) for mask in masks]).cpu()
+    rows = [mask.nonzero().flatten() for mask in flat.split(sizes)]
+    # Keep empty and fully supervised sequences on the regular path.
+    if not any(0 < row.numel() < size for row, size in zip(rows, sizes, strict=True)):
+        return
+    packed = torch.cat(rows).to(masks[0].device, non_blocking=True)
+    batch["response_indices"] = [
+        idx if 0 < idx.numel() < size else None
+        for idx, size in zip(packed.split([row.numel() for row in rows]), sizes, strict=True)
+    ]
+
+
 def normalize_reduced_loss_metrics(keys: list[str], values: list[float]) -> dict[str, float]:
     """Normalize all-reduced metric numerators without dividing by zero.
 
@@ -133,6 +172,7 @@ def get_responses(
     cp_output_is_zigzag: bool = False,
     apply_temperature: bool = True,
     response_hidden_states: bool = False,
+    response_indices: list[torch.Tensor | None] | None = None,
     dynamic_cp_size: int | None = None,
     dynamic_cp_rank: int | None = None,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
@@ -257,6 +297,11 @@ def get_responses(
 
         if qkv_format == "thd":
             seq_start += total_length
+
+        # Keep the model's vocabulary projection unchanged. Gather before FP32 conversion.
+        if response_indices is not None and (idx := response_indices[i]) is not None:
+            logits_chunk = logits_chunk.index_select(0, idx)
+            tokens_chunk = tokens_chunk.index_select(0, idx)
 
         if response_only_fp32:
             # Cast after CP alignment so prompt and padding rows need no FP32 buffer.
@@ -587,6 +632,7 @@ def get_log_probs_and_entropy(
     use_rollout_sampling_replay: bool = False,
     rollout_sampling_mask_ids: list[torch.Tensor] | None = None,
     rollout_sampling_mask_offsets: list[torch.Tensor] | None = None,
+    response_indices: list[torch.Tensor | None] | None = None,
     **_,
 ) -> tuple[torch.Tensor, dict[str, list[torch.Tensor]]]:
     """Compute per-token log-probabilities (and optionally entropy) on
@@ -691,6 +737,17 @@ def get_log_probs_and_entropy(
     tp_group = mpu.get_tensor_model_parallel_group()
     # Entropy used only for metrics needs no backward activations.
     with_entropy_grad = with_entropy and args.entropy_coef != 0
+    if response_indices is not None and (
+        not use_response_only_fp32_logits(args)
+        or lm_head_forward is not None
+        or with_topk
+        or gather_topk_token_ids is not None
+        or use_rollout_sampling_replay
+        or dynamic_cp_size is not None
+        or mpu.get_context_parallel_world_size() != 1
+        or len(response_indices) != len(response_lengths)
+    ):
+        response_indices = None
     responses = get_responses(
         logits,
         args=args,
@@ -703,6 +760,7 @@ def get_log_probs_and_entropy(
         cp_output_is_zigzag=cp_output_is_zigzag,
         apply_temperature=not (is_score_centering or is_grpo_response_head),
         response_hidden_states=is_grpo_response_head,
+        response_indices=response_indices,
         dynamic_cp_size=dynamic_cp_size,
         dynamic_cp_rank=dynamic_cp_rank,
     )
@@ -782,6 +840,12 @@ def get_log_probs_and_entropy(
                 chunk_size=args.log_probs_chunk_size,
                 log_prob_keep_mask=keep_mask,
             )
+            if response_indices is not None and (idx := response_indices[sample_idx]) is not None:
+                # Restore the response layout for masked KL, TIS and entropy reductions.
+                size = response_lengths[sample_idx]
+                log_prob = log_prob.new_zeros(size).index_copy(0, idx, log_prob.reshape(-1)).unsqueeze(-1)
+                if with_entropy:
+                    entropy = entropy.new_zeros(size).index_copy(0, idx, entropy.reshape(-1))
             res["log_probs"].append(log_prob.squeeze(-1))
             if with_entropy:
                 res["entropy"].append(entropy)
@@ -1218,6 +1282,7 @@ def policy_loss_function(
         logits,
         args=args,
         unconcat_tokens=batch["unconcat_tokens"],
+        response_indices=batch.get("response_indices"),
         total_lengths=total_lengths,
         response_lengths=response_lengths,
         use_rollout_sampling_replay=getattr(args, "use_rollout_sampling_replay", False),
