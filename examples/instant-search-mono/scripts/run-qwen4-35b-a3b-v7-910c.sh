@@ -25,6 +25,7 @@ GENRM_NPUS=$((GENRM_NODES * NPUS_PER_NODE))
 ACTOR_NPUS=$((ACTOR_NODES * NPUS_PER_NODE))
 ROLLOUT_NPUS=$((ROLLOUT_NODES * NPUS_PER_NODE))
 NUM_ROLLOUT="${NUM_ROLLOUT:-45}"
+TRAIN_CONTEXT_LEN=$((45 * 1024))
 REWARD_MAX_CONCURRENCY=$((GENRM_NODES < 8 ? 192 * GENRM_NODES : 1536))
 MONO_RL="${MONO_ROOT}/integrations/relax-rl"
 
@@ -256,7 +257,7 @@ ROLLOUT_ARGS=(
     --global-batch-size 256
     --rollout-max-prompt-len 8192
     --rollout-max-response-len 4096
-    --rollout-max-context-len 262144
+    --rollout-max-context-len "${TRAIN_CONTEXT_LEN}"
     --rollout-temperature 1.0
     --encode-max-workers 2
     --mm-processor-pool-size 1
@@ -335,7 +336,7 @@ PERF_ARGS=(
     --pipeline-model-parallel-size 2
     --pipeline-model-parallel-layout "'Et*20|t*20mL'"
     --context-parallel-size 1
-    --expert-model-parallel-size 8
+    --expert-model-parallel-size 16
     --expert-tensor-parallel-size 1
     --sequence-parallel
     --moe-token-dispatcher-type alltoall
@@ -344,7 +345,7 @@ PERF_ARGS=(
     --moe-router-score-function softmax
     --attention-output-gate
     --micro-batch-size 1
-    --max-tokens-per-gpu 262144
+    --max-tokens-per-gpu "${TRAIN_CONTEXT_LEN}"
     --log-probs-chunk-size 1024
     --recompute-granularity full
     --recompute-method block
