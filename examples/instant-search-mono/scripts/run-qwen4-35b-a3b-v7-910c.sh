@@ -220,7 +220,6 @@ RESOURCE_ARGS=(
     --resource "{\"actor\":[1,${ACTOR_NPUS}],\"rollout\":[1,${ROLLOUT_NPUS}],\"genrm\":[1,${GENRM_NPUS}]}"
     --hybrid
     --max-staleness 1
-    --skip-eval-before-train
 )
 
 CKPT_ARGS=(
@@ -263,6 +262,17 @@ ROLLOUT_ARGS=(
     --mm-processor-pool-size 1
     --trust-remote-code
     --seed 42
+)
+
+EVAL_ARGS=(
+    --eval-config "${RUN_DIR}/eval-inputs/eval.yaml"
+    --eval-interval 4
+    --eval-max-prompt-len 8192
+    --eval-max-context-len 262144
+    --agentic-eval-concurrency 128
+    --async-eval-reward-num-workers 8
+    --reward-worker-max-concurrency 8
+    --custom-eval-rollout-log-function-path periodic_eval.log_eval
 )
 
 AGENTIC_ARGS=(
@@ -450,6 +460,7 @@ GENRM_ARGS=(
         "router_config": {"prefix_chars": 4096, "prefix_limit": 32768, "request_timeout_secs": 3510},
         "env_vars": {
             "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
+            "TORCH_EXTENSIONS_DIR": "/root/.cache/torch_extensions/relax-dsv41",
             "SGLANG_NPU_DSV41_FASTPATH": "1",
             "SGLANG_NPU_USE_MULTI_STREAM": "1",
             "SGLANG_NPU_DECODE_FASTPATH": "1",
@@ -503,6 +514,7 @@ ray job submit \
     "${MODEL_ARGS[@]}" \
     "${CKPT_ARGS[@]}" \
     "${ROLLOUT_ARGS[@]}" \
+    "${EVAL_ARGS[@]}" \
     "${AGENTIC_ARGS[@]}" \
     "${REWARD_ARGS[@]}" \
     "${GRPO_ARGS[@]}" \

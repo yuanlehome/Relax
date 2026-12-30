@@ -2,13 +2,15 @@
 """Admit v7 groups and keep CPU-heavy multimodal judging off the rollout loop."""
 
 import asyncio
+import os
+from functools import cache
 from itertools import cycle
 
 import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from relax.engine.filters.base_types import DynamicFilterOutput
-from relax.engine.rewards import async_rm
+from relax.engine.rewards import RewardWorker, async_rm
 
 
 def _empty_answer(sample):
@@ -33,7 +35,32 @@ class _Scorer:
 _scorers = None
 
 
+@cache
+def _eval_workers(count, concurrency):
+    # Mono checks every installed package against the lock frozen on the head.
+    head_ip = os.environ["MASTER_ADDR"]
+    head = next(n["NodeID"] for n in ray.nodes() if n["Alive"] and n["NodeManagerAddress"] == head_ip)
+    worker = RewardWorker.options(
+        scheduling_strategy=NodeAffinitySchedulingStrategy(head, soft=False), max_concurrency=concurrency
+    )
+    return cycle([worker.remote() for _ in range(count)])
+
+
+async def _submit(remote, *payload):
+    submit = asyncio.create_task(asyncio.to_thread(remote, *payload))
+    try:
+        ref = await asyncio.shield(submit)
+        return await ref
+    except asyncio.CancelledError:
+        ray.cancel(await submit, force=False)
+        raise
+
+
 async def reward_func(args, sample, **kwargs):
+    if kwargs.get("evaluation") or (sample.metadata or {}).get("scoring_phase") == "eval":
+        workers = _eval_workers(args.async_eval_reward_num_workers, args.reward_worker_max_concurrency)
+        return await _submit(next(workers).compute_custom.remote, "periodic_eval.reward_func", args, sample, kwargs)
+
     from relax_reward_adapter import reward_func as score
 
     if _empty_answer(sample):
@@ -46,16 +73,13 @@ async def reward_func(args, sample, **kwargs):
         worker = _Scorer.options(scheduling_strategy=local, max_concurrency=args.reward_max_concurrency)
         _scorers = cycle([worker.remote(args) for _ in range(args.reward_num_workers)])
 
-    submit = asyncio.create_task(asyncio.to_thread(next(_scorers).score.remote, sample, kwargs))
-    try:
-        ref = await asyncio.shield(submit)
-        reward, details, record_id = await ref
-    except asyncio.CancelledError:
-        ray.cancel(await submit, force=False)
-        raise
+    reward, details, record_id = await _submit(next(_scorers).score.remote, sample, kwargs)
     sample.reward = reward
     sample.metadata.update(reward_details=details, reward_record_id=record_id)
     return reward
+
+
+reward_func.supports_async_eval = True
 
 
 async def keep_scoreable_group(args, samples):

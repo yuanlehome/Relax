@@ -48,8 +48,8 @@ def _prepare_inputs(run: Path) -> tuple[dict, dict]:
     from instant_search_reward import task_router
 
     cfg = yaml.safe_load((CONFIG / "run.yaml").read_text())
-    cfg.pop("evaluation", None)
-    cfg["relax"] = {"multimodal_keys": cfg["relax"]["multimodal_keys"]}
+    keys = ("multimodal_keys", "use_agentic_rollout", "rollout_max_context_len", "rollout_max_prompt_len")
+    cfg["relax"] = {key: cfg["relax"][key] for key in keys}
     data = Path(os.environ["DATA_DIR"]) / "rl"
     gate = os.environ["SEARCH_URL"]
     exp = cfg["experiment"]
@@ -87,6 +87,68 @@ def _prepare_inputs(run: Path) -> tuple[dict, dict]:
     return cfg, router
 
 
+def _stage_file(source: Path, target: Path, replacements: dict[str, str]) -> None:
+    """Apply local endpoint and deadline overrides before hashing the new worker bundle."""
+    code = source.read_text()
+    for original, replacement in replacements.items():
+        if code.count(original) != 1:
+            raise ValueError(f"Unexpected {source.name} binding: {original}")
+        code = code.replace(original, replacement)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(code)
+
+
+def _prepare_eval(run: Path, cfg: dict, tmp: Path) -> Path:
+    """Resolve the v7 evaluation recipe and stage its pinned AIM judge for the local service."""
+    import aim_bundle
+    import eval_config
+    from eval_profiles import resolve_dataset
+    from genrm import binding
+
+    benchmarks = Path(os.environ["DATA_DIR"]) / "benchmarks"
+    aim_bundle.ROOT = benchmarks / "aim173-v1"
+    aim_bundle.PYTHON = sys.executable
+    name = cfg["evaluation"]["config"]
+    source = CONFIG / name
+    config = eval_config.read(source)
+    entries, _ = eval_config.dataset_entries(source, config)
+    datasets = []
+    for row, defaults in entries:
+        spec = resolve_dataset({**defaults, **row})
+        spec["path"] = str(benchmarks.joinpath(*Path(spec["path"]).parts[-2:]))
+        for metric in spec["evaluation_profile"]:
+            params = metric.get("params", {})
+            if params.get("model") in binding.LUNA_KEYS:
+                params["model"] = "deepseek-v41-1017-medium"
+            if metric["name"] == "answer/evidence_replay":
+                params["timeout_s"] = JUDGE_TIMEOUT
+        datasets.append(spec)
+    _write_yaml(run / name, {"eval": {"runtime": config["runtime"], "datasets": datasets}})
+
+    # Both the native HTTP client and its egress allowlist use this single URL.
+    worker = tmp / "_aim_worker"
+    aim_bundle.install(worker)
+    manifest = json.loads((worker / "manifest.json").read_text())
+    judge = manifest["judge"]
+    if judge["model"] != binding.MODEL:
+        raise ValueError("Unexpected AIM173 judge binding")
+    endpoint = os.environ["LOCAL_GENRM_BASE_URL"] + "/chat/completions"
+    native = worker / "runtime/aio_eval/aim_native.py"
+    _stage_file(native, native, {f"JUDGE_URL = {judge['url']!r}": f"JUDGE_URL = {endpoint!r}"})
+    # Leave time for the pinned AIM subprocess to persist its response before its parent times out.
+    timeout = manifest["timeout"] - 60
+    client = native.with_name("aim_worker.py")
+    _stage_file(
+        client,
+        client,
+        {
+            "timeout_seconds=180": f"timeout_seconds={timeout}",
+            "'timeout_seconds': 180": f"'timeout_seconds': {timeout}",
+        },
+    )
+    return worker
+
+
 def _archive_mono(run: Path, cfg: dict, tmp: Path) -> dict:
     """Bind endpoints and timeouts before Mono hashes either configuration."""
     import ray_local_runtime
@@ -103,6 +165,11 @@ def _archive_mono(run: Path, cfg: dict, tmp: Path) -> dict:
         model["transport"].update(
             per_attempt_timeout_s=JUDGE_TIMEOUT, component_timeout_s={CLAIM_COMPONENT: CLAIM_TIMEOUT}
         )
+    # Mono restores evaluation_models for periodic eval. Bind every alias to this run's GenRM.
+    data["evaluation_models"] = {
+        key: dict(model, provider="openai_compatible", reasoning_efforts=[0.25, "medium", "low"])
+        for key, model in data["models"].items()
+    }
     _write_yaml(gateway, data)
     scorers = gateway.with_name("scorers.yaml")
     data = yaml.safe_load((MONO / PACKAGE / scorers.name).read_text())
@@ -112,7 +179,22 @@ def _archive_mono(run: Path, cfg: dict, tmp: Path) -> dict:
         data["metric_overrides"][name]["deadline_s"] = JUDGE_TIMEOUT + 30
     _write_yaml(scorers, data)
     files = {str(path.relative_to(tmp)): path for path in (gateway, scorers)}
-    return ray_local_runtime.build_archive({"mono": MONO}, run / "code-bundle.tar", mono_files=files)
+    # These Mono evaluators have fixed deadlines below the local GenRM request timeout.
+    evaluation = Path("packages/evaluation/src/instant_search_evaluation")
+    overrides = {
+        evaluation / "summary_judge_v12.py": {"timeout_s = 300.": f"timeout_s = {JUDGE_TIMEOUT + 60}."},
+        evaluation / "issue_lab_text_v2.py": {
+            "timeout_s=120": f"timeout_s={JUDGE_TIMEOUT}",
+            "timeout_s=150": f"timeout_s={JUDGE_TIMEOUT + 60}",
+        },
+        # OpenAI otherwise terminates compatible API calls at its 600s default.
+        PACKAGE / "sdk/gateway.py": {"max_retries=0,": f"max_retries=0, timeout={JUDGE_TIMEOUT},"},
+    }
+    for path, changes in overrides.items():
+        _stage_file(MONO / path, tmp / path, changes)
+        files[str(path)] = tmp / path
+    sources = {"mono": MONO, f"mono/{INTEGRATION}/_aim_worker": _prepare_eval(run, cfg, tmp)}
+    return ray_local_runtime.build_archive(sources, run / "code-bundle.tar", mono_files=files)
 
 
 def _probe_images(run: Path, env: dict) -> None:
@@ -138,12 +220,17 @@ def _probe_images(run: Path, env: dict) -> None:
 
 def _runtime(run: Path, cfg: dict, mono: Path) -> dict:
     import check_budget
+    import prepare_periodic_eval
     import reward_records
     from genrm import binding
 
     artifact = run / "reward-artifact"
     package = artifact / PACKAGE
     binding.verify(package / "gateway_config.yaml", binding.ALL_LOCAL)
+    os.environ["REWARD_GATEWAY_CONFIG"] = str(package / "gateway_config.yaml")
+    digest = prepare_periodic_eval.prepare(
+        run / cfg["evaluation"]["config"], run / "run.yaml", cfg["experiment"]["prompt_data"], run / "eval-inputs"
+    )
     runtime = json.loads(os.environ["RUNTIME_ENV_JSON"])
     env = runtime["env_vars"]
     paths = [*_paths(artifact), str(RELAX), str(EXAMPLE), *_paths(mono), env["PYTHONPATH"]]
@@ -157,6 +244,10 @@ def _runtime(run: Path, cfg: dict, mono: Path) -> dict:
         REWARD_CONFIG=str(package / "reward_config.yaml"),
         REWARD_GATEWAY_CONFIG=str(package / "gateway_config.yaml"),
         MONO_REPORT_ANSWER_LENGTH="1",
+        MONO_EVAL_MANIFEST=str(run / "eval-inputs/manifest.json"),
+        MONO_EVAL_MANIFEST_SHA256=digest,
+        MONO_EVAL_RECORD_DIR=str(run / "eval-records"),
+        DEEPSEEK_V41_1017_KEY="genrm-loopback",
         PYTHONPATH=os.pathsep.join(paths),
     )
     env.update(reward_records.resolve_reward_io_env(cfg, env))
@@ -165,6 +256,7 @@ def _runtime(run: Path, cfg: dict, mono: Path) -> dict:
     _probe_images(run, env)
     # Check imports against the frozen artifact, not the checkout already imported above.
     check = "import ray; import relax_reward_adapter as a; a._get_engine(); a._retry_settings()"
+    check += "; import periodic_eval; periodic_eval.preflight()"
     subprocess.run([sys.executable, "-c", check], env={**os.environ, **env}, cwd=artifact, check=True)
     return runtime
 
