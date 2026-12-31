@@ -153,16 +153,18 @@ PY
         --queue-timeout "${QUEUE_TIMEOUT}" --upstream-timeout "${UPSTREAM_TIMEOUT}" --client-timeout "${CLIENT_TIMEOUT}"
     wait_for "${HEALTH[@]}" "http://${MASTER_IP}:${PORT}/metrics"
 
-    # EP8 dispatch and the Megatron sender must use the same HCCL buffer size.
+    # Rollout dispatch and the Megatron sender must use the same HCCL buffer size.
     export MASTER_ADDR="${MASTER_IP}" HCCL_BUFFSIZE=384
     export LOCAL_GENRM_BASE_URL="http://${MASTER_IP}:8000/genrm/v1"
     export GENRM_SERVE_MAX_ONGOING_REQUESTS=3072 GENRM_HTTP_MAX_CONNECTIONS=3072
     export GENRM_HTTP_MAX_KEEPALIVE_CONNECTIONS=256 GENRM_ENGINE_RETRY_ATTEMPTS=1
     export RELAX_ROLLOUT_EXTRA_ENV_VARS=QWEN38_RL_ROLE=rollout,DEEPEP_HCCL_BUFFSIZE=384
+    export RELAX_REPLAY_CAPACITY_MB=32768
     export RELAX_QWEN38_FP32_ROUTER=1 RELAX_QWEN38_PLE_STREAMED=0 QWEN38_PLE_CPU_OFFLOAD=0
     export RELAX_QSA_MATCH_TRAINING_SCALE=1 SGLANG_VLM_CACHE_SIZE_MB=0 SGLANG_USE_ATTN_TP_NGRAM=0
     RUNTIME_ENV_JSON=$(build_910c_runtime_env OMP_NUM_THREADS MKL_NUM_THREADS OPENBLAS_NUM_THREADS \
         TOKENIZERS_PARALLELISM PYTHONDONTWRITEBYTECODE HCCL_BUFFSIZE RELAX_ROLLOUT_EXTRA_ENV_VARS \
+        RELAX_REPLAY_CAPACITY_MB \
         RELAX_QWEN38_FP32_ROUTER RELAX_QWEN38_PLE_STREAMED QWEN38_PLE_CPU_OFFLOAD \
         RELAX_QSA_MATCH_TRAINING_SCALE SGLANG_VLM_CACHE_SIZE_MB SGLANG_USE_ATTN_TP_NGRAM \
         LOCAL_GENRM_BASE_URL GENRM_SERVE_MAX_ONGOING_REQUESTS GENRM_HTTP_MAX_CONNECTIONS \
@@ -231,7 +233,6 @@ CKPT_ARGS=(
     --use-checkpoint-opt-param-scheduler
     --warm-hf-checkpoint-page-cache
     --megatron-to-hf-mode bridge
-    --save-debug-rollout-data "${RUN_DIR}/training/debug-rollout/rollout-{rollout_id}.pt"
 )
 if [[ -n "${LOAD_DIR:-}" ]]; then
     CKPT_ARGS+=(--load "${LOAD_DIR}")
@@ -243,6 +244,7 @@ ROLLOUT_ARGS=(
     --input-key messages
     --metadata-key metadata
     --multimodal-keys '{"image": "images"}'
+    --use-rollout-routing-replay
     --use-rollout-mm-embedding-replay
     --apply-chat-template-kwargs '{"enable_thinking":false,"preserve_thinking":true}'
     --rollout-global-dataset
@@ -390,26 +392,27 @@ PERF_ARGS=(
 )
 
 SGLANG_ARGS=(
-    --rollout-num-gpus-per-engine 8
+    --rollout-num-gpus-per-engine 4
     --sglang-hf-checkpoint "${MODEL_DIR}"
     --sglang-device npu
     --sglang-load-format dummy
     --sglang-attention-backend ascend
-    --sglang-ep-size 8
+    --sglang-ep-size 4
     --sglang-moe-a2a-backend ascend_ops
     --sglang-moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}'
     --sglang-disable-shared-experts-fusion
     --sglang-mem-fraction-static 0.65
     --sglang-kv-cache-dtype bfloat16
-    --sglang-disable-radix-cache
-    --sglang-max-running-requests 64
-    --sglang-server-concurrency 64
-    --sglang-cuda-graph-max-bs-decode 64
+    --sglang-mamba-radix-cache-strategy extra_buffer
+    --sglang-hybrid-cache-checkpoints-level 3
+    --sglang-max-running-requests 32
+    --sglang-server-concurrency 32
+    --sglang-cuda-graph-max-bs-decode 32
     --sglang-cuda-graph-backend-prefill disabled
     --sglang-chunked-prefill-size 8192
     --sglang-max-prefill-tokens 16384
     --sglang-mamba-ssm-dtype bfloat16
-    --no-sglang-ple-offload-embedding
+    --sglang-ple-offload-embedding
     --sglang-router-retry-initial-backoff-ms 5000
     --use-health-check
     --rollout-health-check-first-wait 180

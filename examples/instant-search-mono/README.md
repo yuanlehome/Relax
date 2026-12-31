@@ -2,7 +2,7 @@
 
 这个示例用 Relax 在 QS 上训练 Qwen4-35B-A3B。Agent 和 v7 评分规则来自同级的 `instant-search-mono` 仓库。训练和评估都通过 Relax 的 SGLang Router 调用本地 DeepSeek V4.1 Flash W4A8。训练判分的 `reasoning_effort` 固定为 `0.25`。
 
-训练前和每 4 个 rollout 评估一次 AIM173 和 Reference Replay 299。评估沿用 v7 的采样和评分参数，原先使用 Luna 的三个 Issue Lab 维度改用本地 DeepSeek。训练上下文上限为 45K，评估为 256K。评估判分由 8 个 worker 各并发处理 8 条样本。打包时将 Summary Judge、Issue Lab 和 Replay 的请求时限设为 1,800 秒，AIM 原生评分的请求时限为 840 秒，低于其 900 秒进程时限。
+训练前和每 4 个 rollout 评估一次 AIM173 和 Reference Replay 299。评估沿用 v7 的采样和评分参数，原先使用 Luna 的三个 Issue Lab 维度改用本地 DeepSeek。训练上下文上限为 45K，评估为 256K。评估判分由 8 个 worker 各并发处理 8 条样本。Summary Judge v1.2 的单次请求时限为 3,480 秒，首次请求与截断后的重试共用 3,540 秒的总时限。Issue Lab 和 Replay 的请求时限仍为 1,800 秒。AIM 原生评分的请求时限为 840 秒，低于其 900 秒进程时限。
 
 ## 启动前准备
 

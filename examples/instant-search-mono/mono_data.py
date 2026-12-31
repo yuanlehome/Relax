@@ -21,6 +21,7 @@ INTEGRATION = Path("integrations/relax-rl")
 PACKAGE = Path("packages/reward/src/instant_search_reward")
 CONFIG = MONO / INTEGRATION / "configs/train/qwen4-vl5654-v4-v7-genrm160-025"
 JUDGE_TIMEOUT = 1800
+SUMMARY_TIMEOUT = 3480  # Below the 3,510 s GenRM router deadline.
 CLAIM_TIMEOUT = 3480
 CLAIM_COMPONENT = "summary_legacy/yewu_claim_hj_by_observation"
 
@@ -182,7 +183,11 @@ def _archive_mono(run: Path, cfg: dict, tmp: Path) -> dict:
     # These Mono evaluators have fixed deadlines below the local GenRM request timeout.
     evaluation = Path("packages/evaluation/src/instant_search_evaluation")
     overrides = {
-        evaluation / "summary_judge_v12.py": {"timeout_s = 300.": f"timeout_s = {JUDGE_TIMEOUT + 60}."},
+        # Summary v1.2 can generate 32K tokens. Its retry shares the evaluator deadline.
+        evaluation / "summary_judge_v12.py": {
+            "timeout_s = 300.": f"timeout_s = {SUMMARY_TIMEOUT + 60}.",
+            "**generation": f"**generation, 'timeout': {SUMMARY_TIMEOUT}",
+        },
         evaluation / "issue_lab_text_v2.py": {
             "timeout_s=120": f"timeout_s={JUDGE_TIMEOUT}",
             "timeout_s=150": f"timeout_s={JUDGE_TIMEOUT + 60}",
@@ -307,7 +312,7 @@ def prepare(run: Path) -> dict:
 def probe_search(run: Path) -> dict:
     from instant_search_sdk import SearchRequest
     from instant_search_tools.general_search import GeneralSearchBackend
-    from managed_search_gate import node_probe_request, probe_node
+    from managed_search_gate import make_node_probe, node_probe_request
     from prompt_sources import iter_rows
 
     cfg = yaml.safe_load((run / "run.yaml").read_text())
@@ -324,4 +329,5 @@ def probe_search(run: Path) -> dict:
     _, body, _ = backend._payload([request.query], 3, user_id=request.context.get("user_id"))
     call_id, body = node_probe_request(body)
     expected = {k: cfg["experiment"]["search_gate"][k] for k in ("concurrency", "qps")}
+    probe_node = make_node_probe()
     return probe_node(gate, body, call_id, expected, cfg["harness"]["search_timeout"])
